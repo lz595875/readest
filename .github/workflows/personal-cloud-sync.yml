@@ -5,6 +5,7 @@ on:
     branches: [personal-cloud-sync]
     paths:
       - '.github/workflows/personal-cloud-sync.yml'
+      - 'scripts/personal-updater-config.mjs'
       - 'apps/readest-app/src/utils/access.ts'
       - 'apps/readest-app/src/__tests__/components/settings/cloudSync.test.ts'
   workflow_dispatch:
@@ -64,7 +65,7 @@ jobs:
       - name: Checkout patch history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: personal-cloud-sync
+          ref: ${{ github.sha }}
           fetch-depth: 0
           path: control
           persist-credentials: false
@@ -87,6 +88,10 @@ jobs:
           git diff --check
           git diff --stat
           git rev-parse HEAD > ../upstream-commit.txt
+      - name: Configure personal updater (no official update fallback)
+        env:
+          PERSONAL_UPDATER_PUBLIC_KEY: ${{ vars.PERSONAL_UPDATER_PUBLIC_KEY }}
+        run: node ../control/scripts/personal-updater-config.mjs
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           package_json_file: source/package.json
@@ -120,15 +125,22 @@ jobs:
       - name: Verify targeted unit tests
         working-directory: source/apps/readest-app
         run: pnpm test --run src/__tests__/components/settings/cloudSync.test.ts src/__tests__/services/sync/cloudSyncProvider.test.ts
-      - name: Build Windows installer without official updater signatures
+      - name: Build Windows installer with personal updater signatures
         if: matrix.platform == 'windows-x64'
         working-directory: source/apps/readest-app
-        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
       - name: Build Android ARM64 APK
         if: matrix.platform == 'android-arm64'
         working-directory: source/apps/readest-app
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -139,17 +151,9 @@ jobs:
           pnpm tauri icon ../../data/icons/readest-book.png
           git restore -- src-tauri
           # The upstream Android sources and the personal cloud patch remain intact.
-          if [[ -n "$ANDROID_KEY_BASE64" ]]; then
-            test -n "$ANDROID_KEY_ALIAS" && test -n "$ANDROID_KEY_PASSWORD"
-            printf '%s' "$ANDROID_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/personal-readest.jks"
-            echo persistent > "$RUNNER_TEMP/android-signing-mode"
-          else
-            ANDROID_KEY_ALIAS=personal-readest
-            ANDROID_KEY_PASSWORD=$(openssl rand -hex 20)
-            echo "::add-mask::$ANDROID_KEY_PASSWORD"
-            keytool -genkeypair -keystore "$RUNNER_TEMP/personal-readest.jks" -storepass "$ANDROID_KEY_PASSWORD" -keypass "$ANDROID_KEY_PASSWORD" -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Readest personal test"
-            echo temporary > "$RUNNER_TEMP/android-signing-mode"
-          fi
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          test -n "$ANDROID_KEY_BASE64" && test -n "$ANDROID_KEY_ALIAS" && test -n "$ANDROID_KEY_PASSWORD"
+          printf '%s' "$ANDROID_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/personal-readest.jks"
           printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" "$RUNNER_TEMP/personal-readest.jks" > src-tauri/gen/android/keystore.properties
           pnpm tauri android build -t aarch64 --config '{"bundle":{"createUpdaterArtifacts":false}}'
       - name: Stage Windows distribution
@@ -157,21 +161,30 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ../dist
-          find target -type f -path '*/bundle/nsis/*.exe' -exec cp {} ../dist/ \;
-          test -n "$(find ../dist -name '*.exe' -print -quit)"
+          exe=$(find target -type f -path '*/bundle/nsis/*.exe' -print -quit)
+          test -n "$exe" && test -s "$exe.sig"
+          cp "$exe" "$exe.sig" ../dist/
       - name: Stage Android distribution
         if: matrix.platform == 'android-arm64'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           mkdir -p ../dist
           apk=$(find apps/readest-app/src-tauri/gen/android/app/build/outputs/apk -type f -name '*release.apk' ! -name '*unsigned*' -print -quit)
           test -n "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
-          mode=$(cat "$RUNNER_TEMP/android-signing-mode")
-          cp "$apk" "../dist/Readest-personal-${{ needs.upstream.outputs.tag }}-arm64-$mode.apk"
+          dest="../dist/Readest-personal-${{ needs.upstream.outputs.tag }}-arm64.apk"
+          cp "$apk" "$dest"
+          (cd apps/readest-app && pnpm tauri signer sign "$(realpath "$GITHUB_WORKSPACE/dist/Readest-personal-${{ needs.upstream.outputs.tag }}-arm64.apk")")
+          test -s "$dest.sig"
       - name: Include corresponding source information
         run: |
-          cp ../personal-cloud-sync.patch ../upstream-commit.txt ../dist/
+          git diff -- apps/readest-app/src/utils/access.ts apps/readest-app/src/__tests__/components/settings/cloudSync.test.ts apps/readest-app/src-tauri/tauri.conf.json apps/readest-app/src/services/constants.ts apps/readest-app/src/components/UpdaterWindow.tsx > ../dist/personal-cloud-sync.patch
+          cp ../upstream-commit.txt ../dist/
+          cp apps/readest-app/release-notes.json ../dist/
+          node -p "require('./apps/readest-app/package.json').version" > ../dist/version.txt
       - uses: actions/upload-artifact@v4
         with:
           name: Readest-personal-${{ needs.upstream.outputs.tag }}-${{ matrix.platform }}
@@ -199,9 +212,36 @@ jobs:
           set -euo pipefail
           release="personal-$TAG"
           upstream_commit=$(cat dist/upstream-commit.txt)
-          printf '%s\n' "Unofficial personal build of Readest $TAG." "Exact upstream source: https://github.com/readest/readest/tree/$upstream_commit" "The attached patch changes only the third-party cloud-sync switch and its tests. All original licensing terms apply." "The Windows installer is unsigned. An Android APK named temporary uses a per-build key and cannot upgrade earlier installations; use a persistent personal signing key for upgrade-compatible builds. Do not install official in-app updates over this build." > notes.txt
+          version=$(cat dist/version.txt)
+          [[ "$version" == "${TAG#v}" ]]
+          python3 - <<'PY'
+          import json, os, pathlib, datetime
+          p = pathlib.Path('dist')
+          def artifact(ext):
+              files = list(p.glob('*.' + ext))
+              if len(files) != 1:
+                  raise ValueError(f'Expected exactly one {ext} artifact')
+              f = files[0]
+              sig = pathlib.Path(str(f) + '.sig').read_text().strip()
+              if not sig:
+                  raise ValueError('Missing signature')
+              from urllib.parse import quote
+              return {'url': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/personal-{os.environ['TAG']}/{quote(f.name)}", 'signature': sig}
+          version = (p / 'version.txt').read_text().strip()
+          release_notes = json.loads((p / 'release-notes.json').read_text())
+          notes = release_notes.get('releases', {}).get(version, {}).get('notes', [])
+          manifest = {
+              'version': version,
+              'pub_date': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              'notes': ' '.join(f'{i+1}. {note}' for i, note in enumerate(notes)),
+              'platforms': {'windows-x86_64': artifact('exe'), 'android-arm64': artifact('apk')}
+          }
+          (p / 'latest.json').write_text(json.dumps(manifest, indent=2))
+          PY
+          printf '%s\n' "Unofficial personal build of Readest $TAG." "Exact upstream source: https://github.com/readest/readest/tree/$upstream_commit" "The attached patch records the cloud-sync and personal updater changes. Original licensing terms apply." "Updates are signed with personal keys. Windows installer is not Authenticode-signed." > notes.txt
           if gh release view "$release" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$release" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$release" dist/* --target "$GITHUB_SHA" --title "Readest Personal $TAG" --notes-file notes.txt --repo "$GITHUB_REPOSITORY"
+            echo "Release already exists; refusing to overwrite a published update or reuse a partially uploaded draft."
+            exit 1
           fi
+          gh release create "$release" dist/* --draft --target "$GITHUB_SHA" --title "Readest Personal $TAG" --notes-file notes.txt --repo "$GITHUB_REPOSITORY"
+          gh release edit "$release" --draft=false --latest --repo "$GITHUB_REPOSITORY"
