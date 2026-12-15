@@ -36,7 +36,7 @@ jobs:
           tag=$(gh api repos/readest/readest/releases/latest --jq .tag_name)
           [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [[ "$EVENT" == schedule ]] && gh release view "personal-$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [[ "$EVENT" == schedule ]] && gh release view "personal-$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft == false and any(.assets[]; .name == "latest.json")) | .isDraft' 2>/dev/null | grep -Fxq false; then
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -149,10 +149,12 @@ jobs:
           rm -rf src-tauri/gen/android
           pnpm tauri android init
           pnpm tauri icon ../../data/icons/readest-book.png
-          git restore -- src-tauri
+          git restore -- src-tauri ':!src-tauri/tauri.conf.json'
           # The upstream Android sources and the personal cloud patch remain intact.
           test -n "$TAURI_SIGNING_PRIVATE_KEY"
-          test -n "$ANDROID_KEY_BASE64" && test -n "$ANDROID_KEY_ALIAS" && test -n "$ANDROID_KEY_PASSWORD"
+          test -n "$ANDROID_KEY_BASE64"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_KEY_PASSWORD"
           printf '%s' "$ANDROID_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/personal-readest.jks"
           printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" "$RUNNER_TEMP/personal-readest.jks" > src-tauri/gen/android/keystore.properties
           pnpm tauri android build -t aarch64 --config '{"bundle":{"createUpdaterArtifacts":false}}'
@@ -172,8 +174,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ../dist
-          apk=$(find apps/readest-app/src-tauri/gen/android/app/build/outputs/apk -type f -name '*release.apk' ! -name '*unsigned*' -print -quit)
-          test -n "$apk"
+          apk=apps/readest-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+          test -f "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           dest="../dist/Readest-personal-${{ needs.upstream.outputs.tag }}-arm64.apk"
           cp "$apk" "$dest"
@@ -204,10 +206,13 @@ jobs:
           pattern: Readest-personal-*
           path: dist
           merge-multiple: true
+      - name: Install signature verification utility
+        run: sudo apt-get update && sudo apt-get install -y minisign
       - name: Publish unofficial personal build
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.upstream.outputs.tag }}
+          PERSONAL_UPDATER_PUBLIC_KEY: ${{ vars.PERSONAL_UPDATER_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           release="personal-$TAG"
@@ -215,7 +220,7 @@ jobs:
           version=$(cat dist/version.txt)
           [[ "$version" == "${TAG#v}" ]]
           python3 - <<'PY'
-          import json, os, pathlib, datetime
+          import json, os, pathlib, datetime, base64, tempfile, subprocess
           p = pathlib.Path('dist')
           def artifact(ext):
               files = list(p.glob('*.' + ext))
@@ -225,6 +230,12 @@ jobs:
               sig = pathlib.Path(str(f) + '.sig').read_text().strip()
               if not sig:
                   raise ValueError('Missing signature')
+              with tempfile.TemporaryDirectory() as td:
+                  pub = pathlib.Path(td) / 'key.pub'
+                  signature = pathlib.Path(td) / 'artifact.minisig'
+                  pub.write_bytes(base64.b64decode(os.environ['PERSONAL_UPDATER_PUBLIC_KEY'].strip(), validate=True))
+                  signature.write_bytes(base64.b64decode(sig, validate=True))
+                  subprocess.run(['minisign', '-Vm', str(f), '-p', str(pub), '-x', str(signature)], check=True)
               from urllib.parse import quote
               return {'url': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/personal-{os.environ['TAG']}/{quote(f.name)}", 'signature': sig}
           version = (p / 'version.txt').read_text().strip()
