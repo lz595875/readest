@@ -20,7 +20,7 @@ function replaceOnce(source, old, next) {
 const configPath = path.join(root, 'src-tauri/tauri.conf.json');
 const constantsPath = path.join(root, 'src/services/constants.ts');
 const windowPath = path.join(root, 'src/components/UpdaterWindow.tsx');
-const configText = fs.readFileSync(configPath, 'utf8');
+const configText = fs.readFileSync(configPath, 'utf8').replace(/\r\n/g, '\n');
 const config = JSON.parse(configText);
 const originalKey = config.plugins?.updater?.pubkey;
 if (!originalKey || !config.plugins.updater.endpoints?.length || config.bundle.createUpdaterArtifacts !== true)
@@ -34,12 +34,12 @@ const parsed = JSON.parse(configOut);
 if (parsed.plugins.updater.pubkey !== key || parsed.plugins.updater.endpoints.length !== 1 ||
     parsed.plugins.updater.endpoints[0] !== base + '/latest.json') throw new Error('Wrong updater configuration');
 
-let constants = fs.readFileSync(constantsPath, 'utf8');
+let constants = fs.readFileSync(constantsPath, 'utf8').replace(/\r\n/g, '\n');
 constants = replaceOnce(constants, "'https://download.readest.com/releases'", "'" + base + "'");
 constants = replaceOnce(constants, "'https://download.readest.com/nightly/latest.json'", "'" + base + "/latest.json'");
 constants = replaceOnce(constants, "'" + originalKey + "'", "'" + key + "'");
 
-let window = fs.readFileSync(windowPath, 'utf8');
+let window = fs.readFileSync(windowPath, 'utf8').replace(/\r\n/g, '\n');
 window = replaceOnce(window,
   'const downloadUrl = data.platforms[platformKey]?.url as string;\n        const apkFilePath',
   'const entry = data.platforms[platformKey];\n        if (!entry?.url || !entry?.signature) throw new Error(\'Missing signed Android update\');\n        const downloadUrl = entry.url as string;\n        const apkFilePath');
