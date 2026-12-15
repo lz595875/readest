@@ -118,10 +118,31 @@ jobs:
       - name: Android SDK and NDK
         if: matrix.platform == 'android-arm64'
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
-      - name: Install dependencies and vendor assets
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+      - name: Prepare vendor assets (Windows)
+        if: matrix.platform == 'windows-x64'
+        working-directory: source/apps/readest-app
+        shell: pwsh
         run: |
-          pnpm install --frozen-lockfile --prefer-offline
-          pnpm --filter @readest/readest-app setup-vendors
+          # Avoid the npx/pnpm Windows executable shim resolving postcss-cli
+          # outside node_modules. Use the already locked, local package.
+          pnpm prepare-vendor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm copy-pdfjs-worker
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm copy-pdfjs-wasm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm copy-pdfjs-fonts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($layer in @("annotation_layer_builder", "text_layer_builder")) {
+            node ./node_modules/postcss-cli/index.js "../../packages/foliate-js/vendor/pdfjs/$layer.css" --no-map -u postcss-nested -o "./public/vendor/pdfjs/$layer.css"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-Item "./public/vendor/pdfjs/$layer.css").Length -eq 0) { throw "Empty generated PDF CSS: $layer" }
+          }
+      - name: Prepare vendor assets (Android)
+        if: matrix.platform == 'android-arm64'
+        run: pnpm --filter @readest/readest-app setup-vendors
       - name: Verify targeted unit tests
         working-directory: source/apps/readest-app
         run: pnpm test --run src/__tests__/components/settings/cloudSync.test.ts src/__tests__/services/sync/cloudSyncProvider.test.ts
