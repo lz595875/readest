@@ -1,0 +1,207 @@
+name: Personal cloud sync builds
+
+on:
+  push:
+    branches: [personal-cloud-sync]
+    paths:
+      - '.github/workflows/personal-cloud-sync.yml'
+      - 'apps/readest-app/src/utils/access.ts'
+      - 'apps/readest-app/src/__tests__/components/settings/cloudSync.test.ts'
+  workflow_dispatch:
+  schedule:
+    - cron: '23 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-cloud-sync-build
+  cancel-in-progress: false
+
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/readest/readest/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT" == schedule ]] && gh release view "personal-$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: upstream
+    if: needs.upstream.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+            rust_target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            platform: android-arm64
+            rust_target: aarch64-linux-android
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    steps:
+      - name: Checkout patch history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: personal-cloud-sync
+          fetch-depth: 0
+          path: control
+          persist-credentials: false
+      - name: Checkout the official stable release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: readest/readest
+          ref: refs/tags/${{ needs.upstream.outputs.tag }}
+          submodules: recursive
+          path: source
+          persist-credentials: false
+      - name: Apply the exact minimal patch or fail
+        run: |
+          set -euo pipefail
+          git -C ../control diff ed1006e689b5988a4baeb189142fc786e3e4a8c6 f71ba2c88cc3a036aaa44a6d8863d04a0dd02688 -- apps/readest-app/src/utils/access.ts apps/readest-app/src/__tests__/components/settings/cloudSync.test.ts > ../personal-cloud-sync.patch
+          test -s ../personal-cloud-sync.patch
+          git apply --check ../personal-cloud-sync.patch
+          git apply ../personal-cloud-sync.patch
+          grep -Fx 'export const CLOUD_SYNC_REQUIRES_PREMIUM = false;' apps/readest-app/src/utils/access.ts
+          git diff --check
+          git diff --stat
+          git rev-parse HEAD > ../upstream-commit.txt
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          package_json_file: source/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: source/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Enable long paths
+        if: matrix.platform == 'windows-x64'
+        run: git config --global core.longpaths true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        if: matrix.platform == 'android-arm64'
+        with:
+          distribution: zulu
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        if: matrix.platform == 'android-arm64'
+        with:
+          packages: platform-tools
+      - name: Android SDK and NDK
+        if: matrix.platform == 'android-arm64'
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+      - name: Install dependencies and vendor assets
+        run: |
+          pnpm install --frozen-lockfile --prefer-offline
+          pnpm --filter @readest/readest-app setup-vendors
+      - name: Verify targeted unit tests
+        working-directory: source/apps/readest-app
+        run: pnpm test --run src/__tests__/components/settings/cloudSync.test.ts src/__tests__/services/sync/cloudSyncProvider.test.ts
+      - name: Build Windows installer without official updater signatures
+        if: matrix.platform == 'windows-x64'
+        working-directory: source/apps/readest-app
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - name: Build Android ARM64 APK
+        if: matrix.platform == 'android-arm64'
+        working-directory: source/apps/readest-app
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init
+          pnpm tauri icon ../../data/icons/readest-book.png
+          git restore -- src-tauri
+          # The upstream Android sources and the personal cloud patch remain intact.
+          if [[ -n "$ANDROID_KEY_BASE64" ]]; then
+            test -n "$ANDROID_KEY_ALIAS" && test -n "$ANDROID_KEY_PASSWORD"
+            printf '%s' "$ANDROID_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/personal-readest.jks"
+            echo persistent > "$RUNNER_TEMP/android-signing-mode"
+          else
+            ANDROID_KEY_ALIAS=personal-readest
+            ANDROID_KEY_PASSWORD=$(openssl rand -hex 20)
+            echo "::add-mask::$ANDROID_KEY_PASSWORD"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/personal-readest.jks" -storepass "$ANDROID_KEY_PASSWORD" -keypass "$ANDROID_KEY_PASSWORD" -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Readest personal test"
+            echo temporary > "$RUNNER_TEMP/android-signing-mode"
+          fi
+          printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" "$RUNNER_TEMP/personal-readest.jks" > src-tauri/gen/android/keystore.properties
+          pnpm tauri android build -t aarch64 --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - name: Stage Windows distribution
+        if: matrix.platform == 'windows-x64'
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+          find target -type f -path '*/bundle/nsis/*.exe' -exec cp {} ../dist/ \;
+          test -n "$(find ../dist -name '*.exe' -print -quit)"
+      - name: Stage Android distribution
+        if: matrix.platform == 'android-arm64'
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+          apk=$(find apps/readest-app/src-tauri/gen/android/app/build/outputs/apk -type f -name '*release.apk' ! -name '*unsigned*' -print -quit)
+          test -n "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          mode=$(cat "$RUNNER_TEMP/android-signing-mode")
+          cp "$apk" "../dist/Readest-personal-${{ needs.upstream.outputs.tag }}-arm64-$mode.apk"
+      - name: Include corresponding source information
+        run: |
+          cp ../personal-cloud-sync.patch ../upstream-commit.txt ../dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Readest-personal-${{ needs.upstream.outputs.tag }}-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [upstream, build]
+    if: needs.upstream.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Readest-personal-*
+          path: dist
+          merge-multiple: true
+      - name: Publish unofficial personal build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          release="personal-$TAG"
+          upstream_commit=$(cat dist/upstream-commit.txt)
+          printf '%s\n' "Unofficial personal build of Readest $TAG." "Exact upstream source: https://github.com/readest/readest/tree/$upstream_commit" "The attached patch changes only the third-party cloud-sync switch and its tests. All original licensing terms apply." "The Windows installer is unsigned. An Android APK named temporary uses a per-build key and cannot upgrade earlier installations; use a persistent personal signing key for upgrade-compatible builds. Do not install official in-app updates over this build." > notes.txt
+          if gh release view "$release" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$release" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$release" dist/* --target "$GITHUB_SHA" --title "Readest Personal $TAG" --notes-file notes.txt --repo "$GITHUB_REPOSITORY"
+          fi
